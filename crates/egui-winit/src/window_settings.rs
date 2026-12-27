@@ -214,14 +214,24 @@ impl WindowSettings {
                 geometry.outer_position_pixels = None;
             }
         } else if cfg!(target_os = "windows") {
-            let mut pos_px = pos_px;
-            clamp_pos_to_monitors(
+            // Default to the primary monitor, in case the correct monitor was disconnected.
+            let Some(default_monitor) = event_loop
+                .primary_monitor()
+                .or_else(|| event_loop.available_monitors().next())
+            else {
+                return; // no monitors 🤷
+            };
+            let monitors: Vec<_> = event_loop
+                .available_monitors()
+                .map(|monitor| MonitorArea::new(&monitor))
+                .collect();
+            geometry.outer_position_pixels = Some(clamp_pos_to_monitors(
                 egui_zoom_factor,
-                event_loop,
-                geometry.inner_size_points,
-                &mut pos_px,
-            );
-            geometry.outer_position_pixels = Some(pos_px);
+                geometry,
+                pos_px,
+                MonitorArea::new(&default_monitor),
+                &monitors,
+            ));
         }
     }
 }
@@ -240,36 +250,51 @@ fn is_x11(_window: &winit::window::Window) -> bool {
     false
 }
 
+/// Where a monitor is on the desktop, and how it is scaled.
+#[derive(Clone, Copy, Debug)]
+struct MonitorArea {
+    rect_px: egui::Rect,
+    scale_factor: f32,
+}
+
+impl MonitorArea {
+    fn new(monitor: &winit::monitor::MonitorHandle) -> Self {
+        Self {
+            rect_px: monitor_rect_px(monitor),
+            scale_factor: monitor.scale_factor() as f32,
+        }
+    }
+}
+
+/// The monitor that the window saved with `geometry` at `position_px` covers the most of,
+/// or `default_monitor` if it is on none of them.
 fn find_active_monitor(
     egui_zoom_factor: f32,
-    event_loop: &winit::event_loop::ActiveEventLoop,
-    window_size_pts: egui::Vec2,
-    position_px: &egui::Pos2,
-) -> Option<winit::monitor::MonitorHandle> {
+    geometry: &WindowGeometry,
+    position_px: egui::Pos2,
+    default_monitor: MonitorArea,
+    monitors: &[MonitorArea],
+) -> MonitorArea {
     profiling::function_scope!();
-    let monitors = event_loop.available_monitors();
 
-    // default to primary monitor, in case the correct monitor was disconnected.
-    let Some(mut active_monitor) = event_loop
-        .primary_monitor()
-        .or_else(|| event_loop.available_monitors().next())
-    else {
-        return None; // no monitors 🤷
-    };
+    // Use the scale factor the window was saved with. With each monitor's own scale factor,
+    // the window would grow on a monitor with a higher one, and that monitor could win
+    // even if the window was never on it.
+    let window_size_px = geometry.inner_size_points * (egui_zoom_factor * geometry.scale_factor);
+    let window_rect = egui::Rect::from_min_size(position_px, window_size_px);
 
+    let mut active_monitor = default_monitor;
     let mut active_monitor_overlap = 0.0;
     for monitor in monitors {
-        let window_size_px = window_size_pts * (egui_zoom_factor * monitor.scale_factor() as f32);
-        let window_rect = egui::Rect::from_min_size(*position_px, window_size_px);
-        let overlap = window_rect.intersect(monitor_rect_px(&monitor)).area();
+        let overlap = window_rect.intersect(monitor.rect_px).area();
 
         if active_monitor_overlap < overlap {
-            active_monitor = monitor;
+            active_monitor = *monitor;
             active_monitor_overlap = overlap;
         }
     }
 
-    Some(active_monitor)
+    active_monitor
 }
 
 fn monitor_rect_px(monitor: &winit::monitor::MonitorHandle) -> egui::Rect {
@@ -283,33 +308,91 @@ fn monitor_rect_px(monitor: &winit::monitor::MonitorHandle) -> egui::Rect {
 
 fn clamp_pos_to_monitors(
     egui_zoom_factor: f32,
-    event_loop: &winit::event_loop::ActiveEventLoop,
-    window_size_pts: egui::Vec2,
-    position_px: &mut egui::Pos2,
-) {
+    geometry: &WindowGeometry,
+    position_px: egui::Pos2,
+    default_monitor: MonitorArea,
+    monitors: &[MonitorArea],
+) -> egui::Pos2 {
     profiling::function_scope!();
 
-    let Some(active_monitor) =
-        find_active_monitor(egui_zoom_factor, event_loop, window_size_pts, position_px)
-    else {
-        return; // no monitors 🤷
-    };
+    let active_monitor = find_active_monitor(
+        egui_zoom_factor,
+        geometry,
+        position_px,
+        default_monitor,
+        monitors,
+    );
 
     let mut window_size_px =
-        window_size_pts * (egui_zoom_factor * active_monitor.scale_factor() as f32);
+        geometry.inner_size_points * (egui_zoom_factor * active_monitor.scale_factor);
     // Add size of title bar. This is 32 px by default in Win 10/11.
     if cfg!(target_os = "windows") {
-        window_size_px += egui::Vec2::new(
-            0.0,
-            32.0 * egui_zoom_factor * active_monitor.scale_factor() as f32,
-        );
+        window_size_px +=
+            egui::Vec2::new(0.0, 32.0 * egui_zoom_factor * active_monitor.scale_factor);
     }
-    let monitor_rect = monitor_rect_px(&active_monitor);
+    let monitor_rect = active_monitor.rect_px;
 
     // Window size cannot be negative or the subsequent `clamp` will panic.
     let window_size = (monitor_rect.size() - window_size_px).max(egui::Vec2::ZERO);
     // To get the maximum position, we get the rightmost corner of the display, then
     // subtract the size of the window to get the bottom right most value window.position
     // can have.
-    *position_px = position_px.clamp(monitor_rect.min, monitor_rect.min + window_size);
+    position_px.clamp(monitor_rect.min, monitor_rect.min + window_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRIMARY: MonitorArea = MonitorArea {
+        rect_px: egui::Rect {
+            min: egui::pos2(0.0, 0.0),
+            max: egui::pos2(2560.0, 1440.0),
+        },
+        scale_factor: 1.0,
+    };
+
+    /// To the right of [`PRIMARY`], scaled to 300 %.
+    const SCALED: MonitorArea = MonitorArea {
+        rect_px: egui::Rect {
+            min: egui::pos2(2560.0, 0.0),
+            max: egui::pos2(6400.0, 2160.0),
+        },
+        scale_factor: 3.0,
+    };
+
+    fn restored(
+        position_px: egui::Pos2,
+        size_points: egui::Vec2,
+        scale_factor: f32,
+        monitors: &[MonitorArea],
+    ) -> egui::Pos2 {
+        let geometry = WindowGeometry {
+            outer_position_pixels: Some(position_px),
+            scale_factor,
+            inner_size_points: size_points,
+        };
+        clamp_pos_to_monitors(1.0, &geometry, position_px, PRIMARY, monitors)
+    }
+
+    /// Regression test for <https://github.com/storytold/photocraft/issues/16660>.
+    #[test]
+    fn a_window_is_restored_to_its_own_monitor_beside_one_with_another_scale() {
+        let monitors = [PRIMARY, SCALED];
+
+        let on_primary = egui::pos2(200.0, 120.0);
+        let size = egui::vec2(2100.0, 1150.0);
+        assert_eq!(restored(on_primary, size, 1.0, &monitors), on_primary);
+
+        let on_scaled = egui::pos2(3000.0, 100.0);
+        let size = egui::vec2(800.0, 500.0);
+        assert_eq!(restored(on_scaled, size, 3.0, &monitors), on_scaled);
+    }
+
+    #[test]
+    fn a_window_whose_monitor_is_gone_is_restored_to_the_default_monitor() {
+        let on_scaled = egui::pos2(3000.0, 100.0);
+        let pos = restored(on_scaled, egui::vec2(800.0, 500.0), 3.0, &[PRIMARY]);
+        assert!(PRIMARY.rect_px.contains(pos), "{pos:?}");
+    }
 }
